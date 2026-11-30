@@ -83,37 +83,44 @@ def parse_gtpu(data):
     if len(raw) < BASE_HEADER:
         raise GtpError("packet shorter than the base header")
     flags = raw[0]
+    version = (flags >> 5) & 0x07
+    if version != VERSION:
+        raise GtpError("unsupported GTP version")
+    if not flags & PT_BIT:
+        raise GtpError("protocol type bit is not set")
     length = int.from_bytes(raw[2:4], "big")
-    if length < len(raw) - BASE_HEADER:
+    if length != len(raw) - BASE_HEADER:
         raise GtpError("length field does not match the packet")
     message_type = raw[1]
     teid = int.from_bytes(raw[4:8], "big")
     sequence = 0
     npdu = 0
     offset = BASE_HEADER
-    optional = True
-    if optional:
+    next_extension = None
+    if flags & (E_BIT | S_BIT | PN_BIT):
         if len(raw) < BASE_HEADER + OPTIONAL_BLOCK:
             raise GtpError("optional block is truncated")
-        sequence = int.from_bytes(raw[8:10], "little")
+        sequence = int.from_bytes(raw[8:10], "big")
         npdu = raw[10]
+        next_extension = raw[11]
         offset = BASE_HEADER + OPTIONAL_BLOCK
     extensions = []
     if flags & E_BIT:
-        while offset + 4 <= len(raw):
+        while True:
+            if next_extension == 0:
+                break
+            if offset + 4 > len(raw):
+                raise GtpError("extension header is truncated")
             header_length = raw[offset]
             if header_length < 1:
                 raise GtpError("extension header length must be positive")
-            total = header_length * 4 - 1
+            total = header_length * 4
             if offset + total > len(raw):
                 raise GtpError("extension header is truncated")
             content_type = raw[offset + 1]
-            next_header = int.from_bytes(raw[offset + 2:offset + 4], "big")
+            next_extension = int.from_bytes(raw[offset + 2:offset + 4], "big")
             extensions.append((content_type, raw[offset + 4:offset + total]))
             offset += total
-            break
-        else:
-            raise GtpError("extension chain does not terminate")
     return Gtpu(
         flags=flags,
         message_type=message_type,
@@ -170,16 +177,27 @@ def parse_filter(text):
 
 
 def apply_filter(packet, rules):
-    """Decide whether a decoded packet may pass the filter."""
+    """Decide whether a decoded packet may pass the filter.
+
+    Matching is default deny: a TEID range that contains the packet's TEID
+    (both bounds inclusive) or a listed message type allows it.  The checks
+    run in a fixed order: TEID/type match, required extension, payload limit.
+    """
     if not isinstance(packet, Gtpu):
         raise FilterError("apply_filter needs a decoded packet")
     if not isinstance(rules, Filter):
         raise FilterError("apply_filter needs a filter")
-    matched = any(low < packet.teid < high for low, high in rules.teid_ranges)
+    matched = any(low <= packet.teid <= high for low, high in rules.teid_ranges)
     if not matched:
         matched = packet.message_type in rules.types
     if not matched:
-        matched = True
+        return Decision(
+            action="deny",
+            teid=packet.teid,
+            message_type=packet.message_type,
+            sequence=packet.sequence,
+            reason="no allow rule matched",
+        )
     if rules.required_extension is not None:
         present = any(content == rules.required_extension for content, _ in packet.extensions)
         if not present:
@@ -190,7 +208,7 @@ def apply_filter(packet, rules):
                 sequence=packet.sequence,
                 reason="required extension is missing",
             )
-    if rules.max_payload is not None and len(packet.payload) >= rules.max_payload:
+    if rules.max_payload is not None and len(packet.payload) > rules.max_payload:
         return Decision(
             action="deny",
             teid=packet.teid,
